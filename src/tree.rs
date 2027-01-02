@@ -573,6 +573,7 @@ where
     }
 
     /// Starting from the node at `ancestor_ptr`, searches for the corresponding descendant node at `descendant_key`.
+    #[inline]
     pub fn find_descendant(
         &self,
         ancestor_ptr: NodePtr,
@@ -585,40 +586,44 @@ where
             ancestor_ptr.level,
             descendant_key.level
         );
+
+        let mut parent_ptr = ancestor_ptr;
+        let mut parent_coords = ancestor_coordinates;
         let level_diff = ancestor_ptr.level - descendant_key.level;
 
-        self.child_pointers(ancestor_ptr).and_then(|children| {
-            let child_coords = if level_diff == 1 {
-                descendant_key.coordinates
-            } else {
-                S::ancestor_key(descendant_key.coordinates, level_diff as u32 - 1)
-            };
-            let min_sibling_coords = S::min_child_key(ancestor_coordinates);
-            let offset = child_coords - min_sibling_coords;
+        for shift in (1..level_diff).rev() {
+            let children = self.child_pointers(parent_ptr)?;
+            let child_coords = S::ancestor_key(descendant_key.coordinates, shift as u32);
+            let offset = child_coords - S::min_child_key(parent_coords);
             let child_index = S::linearize_child(offset);
-            let child_ptr = children.pointers[child_index as usize];
+            let child_alloc_ptr = children.pointers[child_index as usize];
+            if child_alloc_ptr == EMPTY_ALLOC_PTR {
+                return None;
+            }
+            parent_ptr = NodePtr {
+                level: children.level,
+                alloc_ptr: child_alloc_ptr,
+            };
+            parent_coords = child_coords;
+        }
 
-            (child_ptr != EMPTY_ALLOC_PTR)
-                .then_some(child_ptr)
-                .and_then(|child_ptr| {
-                    let child_ptr = NodePtr {
-                        level: children.level,
-                        alloc_ptr: child_ptr,
-                    };
-                    if level_diff == 1 {
-                        // Ancestor is the parent.
-                        Some(ChildRelation {
-                            child: child_ptr,
-                            parent: Some(Parent {
-                                ptr: ancestor_ptr,
-                                coordinates: ancestor_coordinates,
-                                child_index,
-                            }),
-                        })
-                    } else {
-                        self.find_descendant(child_ptr, child_coords, descendant_key)
-                    }
-                })
+        let children = self.child_pointers(parent_ptr)?;
+        let offset = descendant_key.coordinates - S::min_child_key(parent_coords);
+        let child_index = S::linearize_child(offset);
+        let child_alloc_ptr = children.pointers[child_index as usize];
+        if child_alloc_ptr == EMPTY_ALLOC_PTR {
+            return None;
+        }
+        Some(ChildRelation {
+            child: NodePtr {
+                level: children.level,
+                alloc_ptr: child_alloc_ptr,
+            },
+            parent: Some(Parent {
+                ptr: parent_ptr,
+                coordinates: parent_coords,
+                child_index,
+            }),
         })
     }
 
@@ -656,11 +661,37 @@ where
         parent_coordinates: V,
         mut visitor: impl FnMut(NodePtr, V),
     ) {
+        let min_child_coords = S::min_child_key(parent_coordinates);
         self.visit_children(parent_ptr, |child_ptr, child_index| {
-            let child_offset = S::delinearize_child(child_index as ChildIndex);
-            let child_coords = S::min_child_key(parent_coordinates) + child_offset;
+            let child_offset = S::delinearize_child(child_index);
+            let child_coords = min_child_coords + child_offset;
             visitor(child_ptr, child_coords)
         })
+    }
+
+    #[inline]
+    fn visit_children_with_coordinates_rev(
+        &self,
+        parent_ptr: NodePtr,
+        parent_coordinates: V,
+        mut visitor: impl FnMut(NodePtr, V),
+    ) {
+        if let Some(children) = self.child_pointers(parent_ptr) {
+            let min_child_coords = S::min_child_key(parent_coordinates);
+            for (child_index, &child_ptr) in children.pointers.iter().enumerate().rev() {
+                if child_ptr != EMPTY_ALLOC_PTR {
+                    let child_coords =
+                        min_child_coords + S::delinearize_child(child_index as ChildIndex);
+                    visitor(
+                        NodePtr {
+                            level: children.level,
+                            alloc_ptr: child_ptr,
+                        },
+                        child_coords,
+                    );
+                }
+            }
+        }
     }
 
     /// Visit `ancestor_ptr` and all descendants in depth-first order.
@@ -674,12 +705,41 @@ where
         min_level: Level,
         mut visitor: impl FnMut(NodePtr, V) -> VisitCommand,
     ) {
+        if visitor(ancestor_ptr, ancestor_coordinates) != VisitCommand::Continue
+            || ancestor_ptr.level <= min_level
+        {
+            return;
+        }
+        if ancestor_ptr.level == min_level + 1 {
+            self.visit_children_with_coordinates_rev(
+                ancestor_ptr,
+                ancestor_coordinates,
+                |child_ptr, child_coords| {
+                    let _ = visitor(child_ptr, child_coords);
+                },
+            );
+            return;
+        }
+
         let mut stack = SmallVec::<[(NodePtr, V); 32]>::new();
-        stack.push((ancestor_ptr, ancestor_coordinates));
+        self.visit_children_with_coordinates(
+            ancestor_ptr,
+            ancestor_coordinates,
+            |child_ptr, child_coords| {
+                stack.push((child_ptr, child_coords));
+            },
+        );
         while let Some((parent_ptr, parent_coords)) = stack.pop() {
-            let command = visitor(parent_ptr, parent_coords);
-            if let VisitCommand::Continue = command {
-                if parent_ptr.level > min_level {
+            if visitor(parent_ptr, parent_coords) == VisitCommand::Continue {
+                if parent_ptr.level == min_level + 1 {
+                    self.visit_children_with_coordinates_rev(
+                        parent_ptr,
+                        parent_coords,
+                        |child_ptr, child_coords| {
+                            let _ = visitor(child_ptr, child_coords);
+                        },
+                    );
+                } else {
                     self.visit_children_with_coordinates(
                         parent_ptr,
                         parent_coords,
@@ -1252,5 +1312,147 @@ mod test {
             let relation = tree.find_node(key).unwrap();
             assert_eq!(relation.child, ptr);
         }
+    }
+
+    #[test]
+    fn visit_tree_depth_first_order_min_level_and_pruning() {
+        let mut tree = OctreeI32::new(6);
+        let root_key = NodeKey::new(5, IVec3::new(-1, 0, -1));
+        tree.fill_tree_from_root(root_key, 0, |key, entry| {
+            // Keep upper levels populated and prune selectively at deeper levels.
+            if key.level >= 3
+                || ((key.coordinates.x ^ key.coordinates.y ^ key.coordinates.z) & 1) == 0
+            {
+                entry.or_insert_with(|| key.coordinates);
+                VisitCommand::Continue
+            } else {
+                VisitCommand::SkipDescendants
+            }
+        });
+        let root_node = tree.find_root(root_key).unwrap();
+        let root_ptr = NodePtr::new(5, root_node.self_ptr);
+
+        // Reference stack-based DFS for exact order comparison.
+        let reference_dfs = |min_level: Level, skip_level: Option<Level>| {
+            let mut visited = Vec::new();
+            let mut stack = vec![(root_ptr, root_key.coordinates)];
+            while let Some((ptr, coords)) = stack.pop() {
+                visited.push((ptr, coords));
+                let cmd = if skip_level == Some(ptr.level()) {
+                    VisitCommand::SkipDescendants
+                } else {
+                    VisitCommand::Continue
+                };
+                if cmd == VisitCommand::Continue && ptr.level() > min_level {
+                    tree.visit_children_with_coordinates(ptr, coords, |child_ptr, child_coords| {
+                        stack.push((child_ptr, child_coords));
+                    });
+                }
+            }
+            visited
+        };
+
+        for min_level in [0, 1, 2, 4, 5, Level::MAX] {
+            for skip_level in [None, Some(5), Some(3), Some(1), Some(0)] {
+                let mut actual = Vec::new();
+                tree.visit_tree_depth_first(
+                    root_ptr,
+                    root_key.coordinates,
+                    min_level,
+                    |ptr, coords| {
+                        actual.push((ptr, coords));
+                        if skip_level == Some(ptr.level()) {
+                            VisitCommand::SkipDescendants
+                        } else {
+                            VisitCommand::Continue
+                        }
+                    },
+                );
+                assert_eq!(
+                    actual,
+                    reference_dfs(min_level, skip_level),
+                    "DFS mismatch for min_level={min_level}, skip_level={skip_level:?}"
+                );
+            }
+        }
+
+        // Non-existent ancestor pointer visits ancestor only and stops cleanly.
+        let missing_ptr = NodePtr::new(5, 999_999);
+        let mut missing_visited = Vec::new();
+        tree.visit_tree_depth_first(missing_ptr, IVec3::ZERO, 0, |ptr, coords| {
+            missing_visited.push((ptr, coords));
+            VisitCommand::Continue
+        });
+        assert_eq!(missing_visited, vec![(missing_ptr, IVec3::ZERO)]);
+    }
+
+    #[test]
+    fn find_descendant_multi_level_negative_and_missing() {
+        let mut tree = OctreeI32::new(6);
+        let target_coords = IVec3::new(-19, -45, 53);
+        let target_key = NodeKey::new(0, target_coords);
+
+        let mut path = Vec::new();
+        tree.fill_path_to_node_from_root(target_key, |key, entry| {
+            let (ptr, _) = entry.or_insert_with(|| key.coordinates);
+            path.push((NodePtr::new(key.level, ptr), key.coordinates));
+            VisitCommand::Continue
+        });
+        assert_eq!(path.len(), 6);
+
+        let (root_ptr, root_coords) = path[0];
+        for i in 1..path.len() {
+            let (expected_child, child_coords) = path[i];
+            let (expected_parent, parent_coords) = path[i - 1];
+            let key = NodeKey::new(expected_child.level(), child_coords);
+            let rel = tree
+                .find_descendant(root_ptr, root_coords, key)
+                .expect("expected descendant to exist");
+            assert_eq!(rel.child, expected_child);
+            let parent = rel.parent.as_ref().expect("descendant must have a parent");
+            assert_eq!(parent.ptr, expected_parent);
+            assert_eq!(parent.coordinates, parent_coords);
+            assert_eq!(
+                parent_coords * 2 + crate::OctreeShapeI32::delinearize_child(parent.child_index),
+                child_coords
+            );
+
+            // Also verify find_node agrees with find_descendant.
+            assert_eq!(tree.find_node(key), Some(rel));
+        }
+
+        // Missing sibling at level 0 (same level-1 parent, different child index).
+        let sibling_coords = target_coords ^ IVec3::new(1, 0, 0);
+        assert_eq!(
+            tree.find_descendant(root_ptr, root_coords, NodeKey::new(0, sibling_coords)),
+            None
+        );
+
+        // Missing intermediate ancestor at level 3.
+        let missing_branch_coords = target_coords ^ IVec3::new(8, 0, 0);
+        assert_eq!(
+            tree.find_descendant(
+                root_ptr,
+                root_coords,
+                NodeKey::new(0, missing_branch_coords)
+            ),
+            None
+        );
+
+        // Missing ancestor pointer returns None.
+        assert_eq!(
+            tree.find_descendant(NodePtr::new(5, 999_999), root_coords, target_key),
+            None
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn find_descendant_panics_when_ancestor_not_above_descendant() {
+        let mut tree = OctreeI32::new(4);
+        let root_key = NodeKey::new(3, IVec3::ZERO);
+        let (root_node, _) = tree.insert_root(root_key, None, ());
+        let root_ptr = NodePtr::new(3, root_node.self_ptr);
+        let _ = tree.find_descendant(root_ptr, root_key.coordinates, root_key);
     }
 }
